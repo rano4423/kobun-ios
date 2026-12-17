@@ -1,0 +1,149 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Kobun/**"
+      - "Kobun.xcodeproj/**"
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Generate app icon if missing
+        run: |
+          ICON="Kobun/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png"
+          if [ ! -f "$ICON" ]; then
+            python3 - <<'PYEOF'
+          import struct, zlib
+          W=H=1024
+          raw=b""
+          for y in range(H):
+              row=bytearray()
+              for x in range(W):
+                  dx,dy=x-512,y-512
+                  d=(dx*dx+dy*dy)**0.5
+                  if d<110: r,g,b=178,34,34
+                  elif 300<d<370: r,g,b=33,33,33
+                  else: r,g,b=255,255,255
+                  row+=bytes((r,g,b))
+              raw+=b"\x00"+bytes(row)
+          def chunk(t,data):
+              c=t+data
+              return struct.pack(">I",len(data))+c+struct.pack(">I",zlib.crc32(c)&0xffffffff)
+          png=b"\x89PNG\r\n\x1a\n"
+          png+=chunk(b"IHDR",struct.pack(">IIBBBBB",W,H,8,2,0,0,0))
+          png+=chunk(b"IDAT",zlib.compress(raw,6))
+          png+=chunk(b"IEND",b"")
+          open("Kobun/Assets.xcassets/AppIcon.appiconset/AppIcon1024.png","wb").write(png)
+          print("icon generated", len(png))
+          PYEOF
+          fi
+          ls -la "$ICON"
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Kobun.xcodeproj \
+            -scheme Kobun \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee build.log
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/dd/Build/Products/Release-iphoneos/Kobun.app"
+          test -d "$APP_PATH"
+          ls -la "$APP_PATH"
+          rm -rf Payload Kobun-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry Kobun-unsigned.ipa Payload
+          unzip -l Kobun-unsigned.ipa | tee ipa-listing.txt
+          ls -la Kobun-unsigned.ipa
+          shasum -a 256 Kobun-unsigned.ipa | tee ipa-sha256.txt
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kobun-unsigned-ipa
+          path: Kobun-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA to GitHub Release
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ci-${GITHUB_SHA::7}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Kobun-unsigned.ipa ipa-listing.txt --clobber
+          else
+            gh release create "$TAG" Kobun-unsigned.ipa ipa-listing.txt \
+              --title "Kobun CI build $TAG" \
+              --notes "Unsigned IPA built by GitHub Actions from commit $GITHUB_SHA. Sideload with Sideloadly/AltStore/SideStore (it re-signs with your Apple ID)."
+          fi
+
+      - name: Write CI report into repo
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p ci-reports
+          REPORT=ci-reports/latest.md
+          {
+            echo "# Kobun CI build report"
+            echo
+            echo "- Job status: ${{ job.status }}"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "- Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- Xcode: $(xcodebuild -version | head -n 1)"
+            echo
+            if [ -f Kobun-unsigned.ipa ]; then
+              echo "## IPA"
+              echo
+              echo "- Size (bytes): $(stat -f %z Kobun-unsigned.ipa)"
+              echo "- SHA-256: $(cat ipa-sha256.txt 2>/dev/null | awk '{print $1}')"
+              echo
+              echo "## unzip -l Kobun-unsigned.ipa"
+              echo
+              echo '```'
+              cat ipa-listing.txt
+              echo '```'
+              echo
+            fi
+            echo "## build.log (last 150 lines)"
+            echo
+            echo '```'
+            tail -n 150 build.log 2>/dev/null || echo "(no build.log)"
+            echo '```'
+          } > "$REPORT"
+          CONTENT=$(base64 -i "$REPORT")
+          SHA=$(gh api "repos/${{ github.repository }}/contents/ci-reports/latest.md" --jq .sha 2>/dev/null || echo "")
+          if [ -n "$SHA" ] && [ "$SHA" != "null" ]; then
+            gh api -X PUT "repos/${{ github.repository }}/contents/ci-reports/latest.md" \
+              -f message="CI build report [skip ci]" -f content="$CONTENT" -f sha="$SHA"
+          else
+            gh api -X PUT "repos/${{ github.repository }}/contents/ci-reports/latest.md" \
+              -f message="CI build report [skip ci]" -f content="$CONTENT"
+          fi
