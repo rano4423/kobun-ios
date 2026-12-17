@@ -1,0 +1,10 @@
+build/
+DerivedData/
+*.ipa
+Payload/
+ipa-listing.txt
+ipa-sha256.txt
+build.log
+.DS_Store
+xcuserdata/
+__pycache__/
